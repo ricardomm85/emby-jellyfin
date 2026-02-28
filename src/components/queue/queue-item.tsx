@@ -19,6 +19,26 @@ function formatBytes(bytes: number): string {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
+function formatEta(seconds?: number): string {
+  if (seconds === undefined || !isFinite(seconds) || seconds <= 0) return 'calculando...';
+  const s = Math.round(seconds);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${sec}s`;
+  return `${sec}s`;
+}
+
+function humanizeError(error?: string): string | undefined {
+  if (!error) return undefined;
+  if (error.includes('401')) return 'Error de autenticación con Emby (401). Se reintentará con token nuevo.';
+  if (error.includes('403')) return 'Emby denegó acceso al archivo (403).';
+  if (error.includes('Archivo inválido o incompleto')) return 'Emby devolvió un archivo inválido (muy pequeño).';
+  if (error.includes('Ya existe en cola o completado')) return 'Ya está en cola o ya existe una descarga válida.';
+  return error;
+}
+
 export function QueueItemComponent({
   item,
   onCancel,
@@ -26,6 +46,7 @@ export function QueueItemComponent({
   const isDownloading = item.status === "downloading";
   const isPending = item.status === "pending";
   const isSeries = item.itemType === "series" && (item.seasonNumber !== undefined || item.episodeNumber !== undefined);
+  const canRemove = item.status !== "completed";
 
   const getStatusBadge = () => {
     switch (item.status) {
@@ -65,7 +86,7 @@ export function QueueItemComponent({
           </div>
         </div>
         {/* Cancel button on the right */}
-        {(isPending || isDownloading) && (
+        {canRemove && (
           <Button
             size="sm"
             variant="ghost"
@@ -82,8 +103,23 @@ export function QueueItemComponent({
         <ProgressBar progress={item.progress} />
       )}
 
-      {/* Show size info if available */}
-      {item.size !== undefined && item.size > 0 && (
+      {/* Show downloaded / total */}
+      {isDownloading && item.totalBytes !== undefined && item.totalBytes > 0 && (
+        <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+          <div className="flex items-center gap-1">
+            <HardDrive className="h-3 w-3" />
+            <span>
+              {formatBytes(item.downloadedBytes ?? 0)} / {formatBytes(item.totalBytes)}
+            </span>
+          </div>
+          <div>
+            Velocidad: {formatBytes(item.speedBytesPerSec ?? 0)}/s · ETA: {formatEta(item.etaSeconds)}
+          </div>
+        </div>
+      )}
+
+      {/* Show total size info if available */}
+      {!isDownloading && item.size !== undefined && item.size > 0 && (
         <div className="flex items-center gap-1 text-xs text-muted-foreground">
           <HardDrive className="h-3 w-3" />
           <span>{formatBytes(item.size)}</span>
@@ -91,7 +127,10 @@ export function QueueItemComponent({
       )}
 
       {item.error && (
-        <p className="text-sm text-destructive">{item.error}</p>
+        <div className="text-sm text-destructive">
+          <p>{humanizeError(item.error)}</p>
+          <p className="mt-1 text-xs opacity-80">Detalle técnico: {item.error}</p>
+        </div>
       )}
     </div>
   );

@@ -15,6 +15,8 @@ import { getSetting, setSetting } from '../db';
 
 // Configuración desde variables de entorno
 const EMBY_HOST = process.env.EMBY_HOST || '';
+const EMBY_API_KEY = process.env.EMBY_API_KEY || '';
+const EMBY_USER_ID = process.env.EMBY_USER_ID || '';
 const EMBY_EMAIL = process.env.EMBY_EMAIL || '';
 const EMBY_PASSWORD = process.env.EMBY_PASSWORD || '';
 
@@ -45,6 +47,7 @@ async function authenticateWithEmby(
     body: JSON.stringify({
       Username: email,
       Pw: password,
+      Password: password,
     }),
   });
 
@@ -63,13 +66,27 @@ async function authenticateWithEmby(
 /**
  * Inicializa la configuración de Emby autenticando si es necesario
  */
-async function initializeEmbyConfig(): Promise<{ host: string; apiKey: string; userId: string }> {
+async function initializeEmbyConfig(forceRefresh: boolean = false): Promise<{ host: string; apiKey: string; userId: string }> {
   // Si ya tenemos config en cache, usarla
-  if (cachedConfig) {
+  if (cachedConfig && !forceRefresh) {
     return cachedConfig;
   }
 
-  // Intentar obtener de la base de datos primero
+  // Prioridad 1: si hay credenciales, autenticar siempre para obtener token fresco
+  if (EMBY_HOST && EMBY_EMAIL && EMBY_PASSWORD) {
+    try {
+      const { accessToken, userId } = await authenticateWithEmby(EMBY_HOST, EMBY_EMAIL, EMBY_PASSWORD);
+      setSetting('emby_host', EMBY_HOST);
+      setSetting('emby_api_key', accessToken);
+      setSetting('emby_user_id', userId);
+      cachedConfig = { host: EMBY_HOST, apiKey: accessToken, userId };
+      return cachedConfig;
+    } catch {
+      // fallback abajo
+    }
+  }
+
+  // Prioridad 2: base de datos
   const savedHost = getSetting('emby_host');
   const savedApiKey = getSetting('emby_api_key');
   const savedUserId = getSetting('emby_user_id');
@@ -79,7 +96,7 @@ async function initializeEmbyConfig(): Promise<{ host: string; apiKey: string; u
     return cachedConfig;
   }
 
-  // Si no hay credenciales guardadas, autenticar con email/password
+  // Prioridad 3: autenticar con email/password y persistir token
   const host = EMBY_HOST || savedHost;
   const email = EMBY_EMAIL;
   const password = EMBY_PASSWORD;
@@ -114,8 +131,8 @@ export function getEmbyConfig(): { host: string; apiKey: string; userId: string 
 
   // Intentar obtener de variables de entorno o base de datos
   const host = EMBY_HOST || getSetting('emby_host') || '';
-  const apiKey = getSetting('emby_api_key') || '';
-  const userId = getSetting('emby_user_id') || '';
+  const apiKey = EMBY_API_KEY || getSetting('emby_api_key') || '';
+  const userId = EMBY_USER_ID || getSetting('emby_user_id') || '';
 
   if (host && apiKey && userId) {
     cachedConfig = { host, apiKey, userId };
@@ -129,8 +146,9 @@ export function getEmbyConfig(): { host: string; apiKey: string; userId: string 
 /**
  * Asegura que la configuración está inicializada (llamar antes de operaciones)
  */
-export async function ensureAuthenticated(): Promise<void> {
-  await initializeEmbyConfig();
+export async function ensureAuthenticated(): Promise<{ host: string; apiKey: string; userId: string }> {
+  // Forzar refresh para evitar usar API keys estáticas/caducadas cacheadas
+  return initializeEmbyConfig(true);
 }
 
 /**
@@ -152,12 +170,20 @@ async function embyFetch<T>(
   const baseUrl = buildBaseUrl(config.host);
   const url = `${baseUrl}${endpoint}`;
 
-  const response = await fetch(url, {
+  const doFetch = async (apiKey: string) => fetch(url, {
     headers: {
-      'X-Emby-Token': config.apiKey,
+      'X-Emby-Token': apiKey,
       'Accept': 'application/json',
     },
   });
+
+  let response = await doFetch(config.apiKey);
+
+  // Si el token expiró, refrescar sesión y reintentar una vez
+  if (response.status === 401 && EMBY_HOST && EMBY_EMAIL && EMBY_PASSWORD) {
+    const fresh = await initializeEmbyConfig(true);
+    response = await doFetch(fresh.apiKey);
+  }
 
   if (!response.ok) {
     throw new Error(`Error en petición a Emby: ${response.status} ${response.statusText}`);

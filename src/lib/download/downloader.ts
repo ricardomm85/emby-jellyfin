@@ -3,9 +3,9 @@
  * Utiliza streams para descargar archivos y reportar progreso
  */
 
-import { createWriteStream, existsSync } from 'fs';
-import { stat } from 'fs/promises';
-import { pipeline } from 'stream/promises';
+import { createWriteStream, existsSync, statSync } from 'fs';
+import { stat, rename, unlink } from 'fs/promises';
+import { spawn } from 'child_process';
 import { join } from 'path';
 import { ensureDirectory, getDestinationPath } from './organizer';
 
@@ -51,6 +51,7 @@ export interface DownloadOptions {
 interface ActiveDownload {
   options: DownloadOptions;
   controller: AbortController;
+  process?: ReturnType<typeof spawn>;
   startTime: number;
   lastProgressTime: number;
   lastDownloadedBytes: number;
@@ -65,6 +66,7 @@ interface ActiveDownload {
 class DownloadManager {
   private activeDownloads: Map<string, ActiveDownload> = new Map();
   private maxConcurrentDownloads: number = 1;
+  private minValidFileBytes: number = parseInt(process.env.MIN_VALID_FILE_BYTES || '1048576', 10); // 1MB
 
   /**
    * Inicia una nueva descarga
@@ -107,6 +109,8 @@ class DownloadManager {
    */
   private async performDownload(active: ActiveDownload): Promise<string> {
     const { options, controller } = active;
+    let tempPath: string | undefined;
+    let finalPath: string | undefined;
 
     try {
       // Determinar la ruta de destino
@@ -127,23 +131,79 @@ class DownloadManager {
 
       // Verificar si el archivo ya existe
       if (existsSync(destination.fullPath)) {
-        throw new Error(`El archivo ya existe: ${destination.fullPath}`);
+        try {
+          const existing = statSync(destination.fullPath);
+          if (existing.size < this.minValidFileBytes) {
+            await unlink(destination.fullPath).catch(() => undefined);
+          } else {
+            throw new Error(`El archivo ya existe: ${destination.fullPath}`);
+          }
+        } catch {
+          throw new Error(`El archivo ya existe: ${destination.fullPath}`);
+        }
       }
 
-      // Iniciar la descarga
+      tempPath = `${destination.fullPath}.download`;
+      finalPath = destination.fullPath;
+
+      // Si quedó un temporal viejo, limpiarlo
+      if (existsSync(tempPath)) {
+        await unlink(tempPath).catch(() => undefined);
+      }
+
+      // Iniciar la descarga con timeout de primer byte (evita bloqueos eternos)
+      const firstByteTimeoutMs = 30000;
+      const firstByteTimer = setTimeout(() => {
+        if (!controller.signal.aborted) {
+          controller.abort(new Error('Timeout esperando respuesta de Emby (sin datos)'));
+        }
+      }, firstByteTimeoutMs);
+
+      const tokenMatch = options.url.match(/[?&]api_key=([^&]+)/);
+      const token = tokenMatch?.[1];
+
       const response = await fetch(options.url, {
         signal: controller.signal,
+        headers: token
+          ? {
+              'X-Emby-Token': token,
+              'User-Agent': 'EmbyDownloader/1.0',
+            }
+          : {
+              'User-Agent': 'EmbyDownloader/1.0',
+            },
       });
 
       if (!response.ok) {
+        clearTimeout(firstByteTimer);
+
+        // Fallback a curl (igual que emby-script), útil cuando fetch devuelve 403
+        if (response.status === 401 || response.status === 403) {
+          await this.performDownloadWithCurl(active, tempPath, destination.fullPath);
+
+          const stats = await stat(destination.fullPath);
+          active.onProgress?.({
+            id: options.id,
+            status: 'completed',
+            progress: 1,
+            downloadedBytes: stats.size,
+            totalBytes: stats.size,
+            speed: 0,
+            eta: 0,
+          });
+
+          active.onComplete?.(destination.fullPath);
+          return destination.fullPath;
+        }
+
         throw new Error(`Error al descargar: ${response.status} ${response.statusText}`);
       }
 
       const contentLength = response.headers.get('content-length');
       const totalBytes = contentLength ? parseInt(contentLength, 10) : undefined;
 
-      // Crear stream de escritura
-      const fileStream = createWriteStream(destination.fullPath);
+      // Crear stream de escritura en fichero temporal
+      const fileStream = createWriteStream(tempPath);
       const reader = response.body?.getReader();
 
       if (!reader) {
@@ -152,12 +212,18 @@ class DownloadManager {
 
       let downloadedBytes = 0;
       const startTime = Date.now();
+      let receivedFirstChunk = false;
 
       // Leer y escribir en chunks
       while (true) {
         const { done, value } = await reader.read();
 
         if (done) break;
+
+        if (!receivedFirstChunk) {
+          receivedFirstChunk = true;
+          clearTimeout(firstByteTimer);
+        }
 
         downloadedBytes += value.length;
 
@@ -182,11 +248,21 @@ class DownloadManager {
       }
 
       fileStream.end();
+      clearTimeout(firstByteTimer);
 
       // Verificar que el archivo se haya descargado correctamente
-      const stats = await stat(destination.fullPath);
+      const stats = await stat(tempPath);
       if (stats.size === 0) {
         throw new Error('El archivo descargado está vacío');
+      }
+
+      // Mover de .download a archivo final
+      await rename(tempPath, destination.fullPath);
+
+      // Validación mínima anti-respuestas HTML/errores truncados (ej: 71 bytes)
+      const finalStats = await stat(destination.fullPath);
+      if (finalStats.size < this.minValidFileBytes) {
+        throw new Error(`Archivo inválido o incompleto (${finalStats.size} bytes)`);
       }
 
       // Notificar completitud
@@ -204,6 +280,13 @@ class DownloadManager {
 
       return destination.fullPath;
     } catch (error) {
+      if (tempPath && existsSync(tempPath)) {
+        await unlink(tempPath).catch(() => undefined);
+      }
+      if (finalPath && existsSync(finalPath)) {
+        await unlink(finalPath).catch(() => undefined);
+      }
+
       if (error instanceof Error && error.name === 'AbortError') {
         active.onProgress?.({
           id: options.id,
@@ -234,6 +317,69 @@ class DownloadManager {
     }
   }
 
+  private async performDownloadWithCurl(
+    active: ActiveDownload,
+    tempPath: string,
+    finalPath: string
+  ): Promise<void> {
+    const { options } = active;
+    const tokenMatch = options.url.match(/[?&]api_key=([^&]+)/);
+    const token = tokenMatch?.[1] || '';
+
+    await new Promise<void>((resolve, reject) => {
+      const args = ['-L', '-C', '-', '-o', tempPath, options.url];
+      if (token) {
+        args.push('-H', `X-Emby-Token: ${token}`);
+      }
+
+      const child = spawn('curl', args, { stdio: 'ignore' });
+      active.process = child;
+
+      const interval = setInterval(async () => {
+        try {
+          if (existsSync(tempPath)) {
+            const s = await stat(tempPath);
+            active.onProgress?.({
+              id: options.id,
+              status: 'downloading',
+              progress: 0,
+              downloadedBytes: s.size,
+              totalBytes: undefined,
+              speed: 0,
+              eta: undefined,
+            });
+          }
+        } catch {}
+      }, 1000);
+
+      child.on('error', (err) => {
+        clearInterval(interval);
+        reject(err);
+      });
+
+      child.on('exit', async (code) => {
+        clearInterval(interval);
+        if (code === 0) {
+          await rename(tempPath, finalPath);
+          try {
+            const s = await stat(finalPath);
+            if (s.size < this.minValidFileBytes) {
+              await unlink(finalPath).catch(() => undefined);
+              reject(new Error(`Archivo inválido o incompleto (${s.size} bytes)`));
+              return;
+            }
+          } catch (e) {
+            reject(e as Error);
+            return;
+          }
+          resolve();
+        } else {
+          reject(new Error(`curl terminó con código ${code}`));
+        }
+      });
+    });
+  }
+
   /**
    * Pausa una descarga
    */
@@ -242,6 +388,9 @@ class DownloadManager {
     if (!download) return false;
 
     download.controller.abort();
+    if (download.process && !download.process.killed) {
+      download.process.kill('SIGTERM');
+    }
     this.activeDownloads.delete(id);
     return true;
   }

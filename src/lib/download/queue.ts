@@ -14,6 +14,7 @@ import {
   getNextPendingItem,
   completeDownload,
   getQueueItem,
+  existsQueuedOrCompletedByEmbyItemId,
   type DownloadQueueItem,
 } from '../db';
 import { downloadManager } from './downloader';
@@ -122,19 +123,25 @@ class QueueProcessor {
 
     try {
       // Obtener información adicional del item si es necesario
-      const embyItem = await getItem(item.emby_item_id);
-      const container = embyItem.Container || 'mkv';
+      let embyItem: any = null;
+      try {
+        embyItem = await getItem(item.emby_item_id);
+      } catch (e) {
+        console.warn(`No se pudo obtener metadata de Emby para ${item.emby_item_id}, usando fallback local`);
+      }
+
+      const container = embyItem?.Container || 'mkv';
 
       // Calcular la ruta de destino antes de iniciar la descarga
       const downloadType: 'movie' | 'episode' = item.type === 'movie' ? 'movie' : 'episode';
       const { getDestinationPath } = await import('./organizer');
       const destination = await getDestinationPath(
         downloadType,
-        item.series_id ? (embyItem.SeriesName || item.emby_item_name) : item.emby_item_name,
+        item.series_id ? (embyItem?.SeriesName || item.emby_item_name) : item.emby_item_name,
         item.year,
         item.season_number,
         item.episode_number,
-        item.type === 'episode' ? embyItem.Name : item.emby_item_name,
+        item.type === 'episode' ? (embyItem?.Name || item.emby_item_name) : item.emby_item_name,
         container
       );
 
@@ -151,7 +158,7 @@ class QueueProcessor {
           type: downloadType,
           name: item.emby_item_name,
           year: item.year,
-          seriesName: item.series_id ? embyItem.SeriesName : undefined,
+          seriesName: item.series_id ? (embyItem?.SeriesName || item.emby_item_name) : undefined,
           seasonNumber: item.season_number,
           episodeNumber: item.episode_number,
           episodeTitle: item.type === 'episode' ? embyItem.Name : undefined,
@@ -325,27 +332,37 @@ class QueueProcessor {
       return true;
     }
 
-    // Si no es la actual, actualizar estado en cola
+    // Si no es la actual, eliminar de cola (incluye errores para permitir reintento limpio)
     const item = getQueueItem(id);
-    if (item && (item.status === 'pending' || item.status === 'paused' || item.status === 'downloading')) {
-      // Eliminar el archivo físico si existe
+    if (item) {
       if (item.destination_path) {
         deleteDownloadFile(item.destination_path);
       }
 
-      updateQueueItem(id, {
-        status: 'cancelled',
-        completed_at: Date.now(),
-      });
+      // Para pendientes/pausados/downloading lo marcamos y movemos a historial
+      if (item.status === 'pending' || item.status === 'paused' || item.status === 'downloading') {
+        updateQueueItem(id, {
+          status: 'cancelled',
+          completed_at: Date.now(),
+        });
+        completeDownload(id);
 
-      completeDownload(id);
+        progressEmitter.emit('download', {
+          id,
+          status: 'cancelled',
+        });
+        return true;
+      }
 
-      progressEmitter.emit('download', {
-        id,
-        status: 'cancelled',
-      });
-
-      return true;
+      // Para errores, lo quitamos directamente de cola
+      if (item.status === 'error' || item.status === 'cancelled') {
+        removeFromQueue(id);
+        progressEmitter.emit('queue', {
+          type: 'removed',
+          id,
+        });
+        return true;
+      }
     }
 
     return false;
@@ -407,6 +424,10 @@ export async function addMovieToQueue(
   year: number,
   downloadUrl: string
 ): Promise<string> {
+  if (existsQueuedOrCompletedByEmbyItemId(embyItemId)) {
+    throw new Error(`Ya existe en cola o completado: ${embyItemName}`);
+  }
+
   const id = randomUUID();
 
   const item = addToQueue({
@@ -446,6 +467,10 @@ export async function addEpisodeToQueue(
   episodeNumber: number,
   downloadUrl: string
 ): Promise<string> {
+  if (existsQueuedOrCompletedByEmbyItemId(embyItemId)) {
+    throw new Error(`Ya existe en cola o completado: ${embyItemName}`);
+  }
+
   const id = randomUUID();
 
   const item = addToQueue({
